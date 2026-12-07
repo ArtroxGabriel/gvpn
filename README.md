@@ -20,8 +20,17 @@ A lean Linux CLI wrapper around OpenVPN for managing multiple VPN profiles—inc
 
 ```bash
 cargo build --release
+mkdir -p ~/.local/bin
 cp target/release/gvpn ~/.local/bin/gvpn
 ```
+
+Make sure `~/.local/bin` is on your `PATH`. If it isn't, add it to your shell config (e.g. `~/.bashrc` or `~/.zshrc`):
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+(For Fish: `fish_add_path ~/.local/bin`.)
 
 ## Configuration Layout
 
