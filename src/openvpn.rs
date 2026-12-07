@@ -54,16 +54,20 @@ pub fn build_openvpn_args(
 }
 
 pub fn extract_tun_device(log_contents: &str) -> Option<String> {
-    const PREFIX: &str = "TUN/TAP device ";
+    const PREFIXES: &[&str] = &["TUN/TAP device ", "DCO device ", "ovpn-dco device "];
     const SUFFIX: &str = " opened";
 
     let mut found = None;
     for line in log_contents.lines() {
-        if let Some(after_prefix) = line.split_once(PREFIX).map(|(_, rest)| rest)
-            && let Some(dev) = after_prefix.split_once(SUFFIX).map(|(dev, _)| dev.trim())
-            && !dev.is_empty()
-        {
-            found = Some(dev.to_string());
+        for prefix in PREFIXES {
+            if let Some(after_prefix) = line.split_once(prefix).map(|(_, rest)| rest)
+                && let Some(raw_dev) = after_prefix.split_once(SUFFIX).map(|(dev, _)| dev.trim())
+            {
+                let dev = raw_dev.trim_start_matches('[').trim_end_matches(']').trim();
+                if !dev.is_empty() {
+                    found = Some(dev.to_string());
+                }
+            }
         }
     }
     found
@@ -160,6 +164,22 @@ Mon Dec 07 08:20:01 2026 OpenVPN 2.6.12 x86_64-pc-linux-gnu
 Mon Dec 07 08:20:02 2026 TUN/TAP device tun1 opened
 Mon Dec 07 08:20:02 2026 /usr/bin/update-systemd-resolved tun1 1500 0 10.8.0.14 255.255.255.0 init
 Mon Dec 07 08:20:03 2026 Initialization Sequence Completed
+";
+        assert_eq!(
+            parse_log_state(log),
+            LogState::Connected {
+                device: Some("tun1".into())
+            }
+        );
+        assert_eq!(extract_tun_device(log), Some("tun1".into()));
+    }
+
+    #[test]
+    fn extracts_dco_device_from_openvpn_27_log() {
+        let log = "\
+2026-12-07 08:57:32 us=368295 DCO device tun1 opened
+2026-12-07 08:57:32 us=368308 ovpn-dco device [tun1] opened
+2026-12-07 08:57:32 us=511557 Initialization Sequence Completed
 ";
         assert_eq!(
             parse_log_state(log),
