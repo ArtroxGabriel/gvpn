@@ -1,0 +1,18 @@
+[package]
+name = "gabs_vpns"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "gvpn"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+owo-colors = "4"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
