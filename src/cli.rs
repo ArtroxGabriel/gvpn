@@ -6,9 +6,12 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::config::{
     AddProfileRequest, ConfigStore, FileCheck, ResolvedProfile, check_file,
-    check_loose_secret_permissions,
+    check_loose_secret_permissions, validate_profile_name,
 };
-use crate::runtime::{CommandRunner, DownOutcome, ProfileStatus, Runtime, RuntimeError, UpOutcome};
+use crate::runtime::{
+    CommandRunner, DownOutcome, ProfileStatus, Runtime, RuntimeError, UpOutcome,
+    validate_profile_files,
+};
 use crate::ui::Ui;
 
 #[derive(Debug, Parser)]
@@ -171,7 +174,11 @@ fn handle_config<R: CommandRunner>(
             };
             match store.add(req) {
                 Ok(profile) => {
-                    let _ = writeln!(out, "{}", ui.ok(&format!("Profile '{}' saved.", profile.name)));
+                    let _ = writeln!(
+                        out,
+                        "{}",
+                        ui.ok(&format!("Profile '{}' saved.", profile.name))
+                    );
                     print_secret_warnings(&profile, ui, err);
                     0
                 }
@@ -212,13 +219,13 @@ fn handle_config<R: CommandRunner>(
                 } else {
                     ui.warn("STOPPED")
                 };
-                let _ = writeln!(out, "{:<20} {badge}", ui.bold(name));
+                let _ = writeln!(out, "{} {badge}", ui.bold(&format!("{name:<20}")));
             }
             for orphan in orphans {
                 let _ = writeln!(
                     out,
-                    "{:<20} {}",
-                    ui.bold(&orphan),
+                    "{} {}",
+                    ui.bold(&format!("{orphan:<20}")),
                     ui.warn("REMOVED (files kept)")
                 );
             }
@@ -267,6 +274,10 @@ fn handle_config<R: CommandRunner>(
             0
         }
         ConfigAction::Remove { name, purge } => {
+            if let Err(e) = validate_profile_name(&name) {
+                let _ = writeln!(err, "{}", ui.err(&format!("Error: {e}")));
+                return 1;
+            }
             if let Some(pid) = runtime.is_running(&name) {
                 let _ = writeln!(
                     err,
@@ -312,20 +323,59 @@ fn handle_up<R: CommandRunner>(
             return 1;
         }
     };
+
+    if let Some(pid) = runtime.is_running(name) {
+        let _ = writeln!(
+            out,
+            "{}",
+            ui.warn(&format!("VPN '{name}' is already running (PID: {pid})."))
+        );
+        return 0;
+    }
+
+    match validate_profile_files(&profile) {
+        Ok(unreadable) => {
+            for path in unreadable {
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    ui.ewarn(&format!(
+                        "Note: '{}' is unreadable as non-root; delegating check to sudo openvpn.",
+                        path.display()
+                    ))
+                );
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{}", ui.err(&format!("Error: {e}")));
+            return 1;
+        }
+    }
+
     print_secret_warnings(&profile, ui, err);
 
-    let _ = writeln!(out, "{}", ui.info(&format!("Starting OpenVPN for '{name}'...")));
-    let _ = write!(out, "{}", ui.info("Verifying connection"));
+    let _ = writeln!(
+        out,
+        "{}",
+        ui.info(&format!("Starting OpenVPN for '{name}'..."))
+    );
     let _ = out.flush();
 
+    let mut verifying_started = false;
     let mut on_tick = || {
+        if !verifying_started {
+            let _ = write!(out, "{}", ui.info("Verifying connection"));
+            verifying_started = true;
+        }
         let _ = write!(out, "{}", ui.info("."));
         let _ = out.flush();
     };
 
     match runtime.up(&profile, Duration::from_secs(timeout), &mut on_tick) {
         Ok(UpOutcome::AlreadyRunning { pid }) => {
-            let _ = writeln!(out);
+            if verifying_started {
+                let _ = writeln!(out);
+            }
             let _ = writeln!(
                 out,
                 "{}",
@@ -338,7 +388,9 @@ fn handle_up<R: CommandRunner>(
             device,
             interface,
         }) => {
-            let _ = writeln!(out, " {}", ui.ok("Success!"));
+            if verifying_started {
+                let _ = writeln!(out, " {}", ui.ok("Success!"));
+            }
             let mut details = format!("VPN '{name}' connected (PID: {pid}");
             if let Some(iface) = interface {
                 let ips = if iface.addresses.is_empty() {
@@ -359,7 +411,9 @@ fn handle_up<R: CommandRunner>(
             log_snippet,
             ..
         }) => {
-            let _ = writeln!(out);
+            if verifying_started {
+                let _ = writeln!(out);
+            }
             let _ = writeln!(err, "{}", ui.err(&format!("Connection failed: {reason}")));
             if !log_snippet.is_empty() {
                 let _ = writeln!(err, "{}", ui.ewarn("--- OpenVPN Log Snippet ---"));
@@ -371,7 +425,9 @@ fn handle_up<R: CommandRunner>(
             1
         }
         Err(e) => {
-            let _ = writeln!(out);
+            if verifying_started {
+                let _ = writeln!(out);
+            }
             let _ = writeln!(err, "{}", ui.err(&format!("Error: {e}")));
             1
         }
@@ -413,6 +469,10 @@ fn handle_down<R: CommandRunner>(
     }
 
     let name = args.name.expect("clap enforces name when --all is absent");
+    if let Err(e) = validate_profile_name(&name) {
+        let _ = writeln!(err, "{}", ui.err(&format!("Error: {e}")));
+        return 1;
+    }
     stop_one(&name, args.force, runtime, ui, out, err)
 }
 
@@ -426,11 +486,7 @@ fn stop_one<R: CommandRunner>(
 ) -> i32 {
     match runtime.down(name, force) {
         Ok(DownOutcome::NotRunning) => {
-            let _ = writeln!(
-                out,
-                "{}",
-                ui.warn(&format!("VPN '{name}' is not running."))
-            );
+            let _ = writeln!(out, "{}", ui.warn(&format!("VPN '{name}' is not running.")));
             0
         }
         Ok(DownOutcome::Stopped { pid, forced }) => {
@@ -491,9 +547,9 @@ fn handle_status<R: CommandRunner>(
     for profile_name in profiles.keys() {
         let st = runtime.status(profile_name, 0);
         let status_str = if st.pid.is_some() {
-            ui.ok("RUNNING")
+            ui.ok(&format!("{:<10}", "RUNNING"))
         } else {
-            ui.warn("STOPPED")
+            ui.warn(&format!("{:<10}", "STOPPED"))
         };
         let pid_str = st
             .pid
@@ -508,7 +564,7 @@ fn handle_status<R: CommandRunner>(
             .unwrap_or_else(|| "-".to_string());
         let _ = writeln!(
             out,
-            "{:<18} {:<10} {:<8} {:<10} {}",
+            "{:<18} {} {:<8} {:<10} {}",
             profile_name, status_str, pid_str, dev_str, ip_str
         );
     }
@@ -625,11 +681,7 @@ mod tests {
         fn sleep(&self, _duration: Duration) {}
     }
 
-    fn exec(
-        args: &[&str],
-        store: &ConfigStore,
-        rt: &Runtime<StubRunner>,
-    ) -> (i32, String, String) {
+    fn exec(args: &[&str], store: &ConfigStore, rt: &Runtime<StubRunner>) -> (i32, String, String) {
         let cli = Cli::try_parse_from(args).expect("CLI should parse");
         let ui = Ui::with_color(false, false);
         let mut out = Vec::new();
@@ -727,11 +779,8 @@ mod tests {
         fs::write(run.path().join("serpro.pid"), "200\n").unwrap();
         let runner = StubRunner::new();
         runner.running_pids.borrow_mut().insert(200);
-        let rt = Runtime::with_poll_interval(
-            runner,
-            run.path().to_path_buf(),
-            Duration::from_millis(1),
-        );
+        let rt =
+            Runtime::with_poll_interval(runner, run.path().to_path_buf(), Duration::from_millis(1));
 
         let (code, _, err) = exec(&["gvpn", "config", "remove", "serpro"], &store, &rt);
         assert_ne!(code, 0);
@@ -769,11 +818,8 @@ mod tests {
         .unwrap();
         let runner = StubRunner::new();
         runner.running_pids.borrow_mut().insert(101);
-        let rt = Runtime::with_poll_interval(
-            runner,
-            run.path().to_path_buf(),
-            Duration::from_millis(1),
-        );
+        let rt =
+            Runtime::with_poll_interval(runner, run.path().to_path_buf(), Duration::from_millis(1));
 
         let (code, out, _) = exec(&["gvpn", "status"], &store, &rt);
         assert_eq!(code, 0);
@@ -810,11 +856,8 @@ mod tests {
         fs::write(run.path().join("huracan.pid"), "101\n").unwrap();
         let runner = StubRunner::new();
         runner.running_pids.borrow_mut().insert(101);
-        let rt = Runtime::with_poll_interval(
-            runner,
-            run.path().to_path_buf(),
-            Duration::from_millis(1),
-        );
+        let rt =
+            Runtime::with_poll_interval(runner, run.path().to_path_buf(), Duration::from_millis(1));
 
         let (code, out, _) = exec(&["gvpn", "down", "--all"], &store, &rt);
         assert_eq!(code, 0);
@@ -826,5 +869,98 @@ mod tests {
     fn down_requires_name_or_all() {
         assert!(Cli::try_parse_from(["gvpn", "down"]).is_err());
         assert!(Cli::try_parse_from(["gvpn", "down", "huracan", "--all"]).is_err());
+    }
+
+    #[test]
+    fn down_and_remove_reject_traversal_profile_names() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        let (code, _, err) = exec(&["gvpn", "down", "../evil"], &store, &rt);
+        assert_ne!(code, 0);
+        assert!(err.contains("invalid profile name"));
+
+        let (code, _, err) = exec(&["gvpn", "config", "remove", "../evil"], &store, &rt);
+        assert_ne!(code, 0);
+        assert!(err.contains("invalid profile name"));
+    }
+
+    #[test]
+    fn up_does_not_print_starting_when_already_running() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let ovpn = cfg.path().join("huracan.ovpn");
+        fs::write(&ovpn, "client\n").unwrap();
+
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        store
+            .add(AddProfileRequest {
+                name: "huracan".into(),
+                config: ovpn,
+                ca: None,
+                auth_user_pass: None,
+                cert: None,
+                key: None,
+                tls_crypt: None,
+                working_dir: None,
+                extra_args: vec![],
+                copy: false,
+                force: false,
+            })
+            .unwrap();
+
+        fs::write(run.path().join("huracan.pid"), "555\n").unwrap();
+        let runner = StubRunner::new();
+        runner.running_pids.borrow_mut().insert(555);
+        let rt =
+            Runtime::with_poll_interval(runner, run.path().to_path_buf(), Duration::from_millis(1));
+
+        let (code, out, _) = exec(&["gvpn", "up", "huracan"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(!out.contains("Starting OpenVPN"));
+        assert!(!out.contains("Verifying connection"));
+        assert!(out.contains("already running"));
+    }
+
+    #[test]
+    fn colored_status_table_pads_before_ansi_codes() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        store
+            .add(AddProfileRequest {
+                name: "huracan".into(),
+                config: PathBuf::from("huracan.ovpn"),
+                ca: None,
+                auth_user_pass: None,
+                cert: None,
+                key: None,
+                tls_crypt: None,
+                working_dir: None,
+                extra_args: vec![],
+                copy: false,
+                force: false,
+            })
+            .unwrap();
+
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+        let cli = Cli::try_parse_from(["gvpn", "status"]).unwrap();
+        let ui = Ui::with_color(true, true);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_cli(cli, &store, &rt, &ui, &mut out, &mut err);
+        assert_eq!(code, 0);
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains(&ui.warn(&format!("{:<10}", "STOPPED"))));
     }
 }

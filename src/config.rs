@@ -145,10 +145,8 @@ impl ConfigStore {
             path: path.clone(),
             source,
         })?;
-        let parsed: ConfigFile = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
-            path,
-            source,
-        })?;
+        let parsed: ConfigFile =
+            toml::from_str(&raw).map_err(|source| ConfigError::Parse { path, source })?;
         Ok(parsed.profiles)
     }
 
@@ -246,7 +244,11 @@ impl ConfigStore {
 
         let entry = ProfileConfig {
             config: store_path(&req.config, false)?,
-            ca: req.ca.as_deref().map(|p| store_path(p, false)).transpose()?,
+            ca: req
+                .ca
+                .as_deref()
+                .map(|p| store_path(p, false))
+                .transpose()?,
             auth_user_pass: req
                 .auth_user_pass
                 .as_deref()
@@ -267,9 +269,7 @@ impl ConfigStore {
                 .as_deref()
                 .map(|p| store_path(p, true))
                 .transpose()?,
-            working_dir: req
-                .working_dir
-                .map(|p| p.to_string_lossy().into_owned()),
+            working_dir: req.working_dir.map(|p| p.to_string_lossy().into_owned()),
             extra_args: req.extra_args,
         };
 
@@ -366,11 +366,9 @@ fn ensure_private_dir(path: &Path) -> Result<(), ConfigError> {
         path: path.to_path_buf(),
         source,
     })?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| {
-        ConfigError::Io {
-            path: path.to_path_buf(),
-            source,
-        }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
     })
 }
 

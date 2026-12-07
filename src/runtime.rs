@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::config::{FileCheck, ResolvedProfile, check_file};
+use crate::config::{FileCheck, ResolvedProfile, check_file, validate_profile_name};
 use crate::net::{InterfaceInfo, parse_ip_brief};
-use crate::openvpn::{LogState, build_openvpn_args, extract_tun_device, parse_log_state, tail_lines};
+use crate::openvpn::{
+    LogState, build_openvpn_args, extract_tun_device, parse_log_state, tail_lines,
+};
 use crate::process::{is_openvpn_pid, read_pid_file};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -18,6 +20,8 @@ const FAILURE_LOG_SNIPPET_LINES: usize = 15;
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error("invalid profile name '{0}': use 1-64 characters from [a-zA-Z0-9_-]")]
+    InvalidProfileName(String),
     #[error("required file not found: '{0}'")]
     MissingFile(PathBuf),
     #[error("command '{command}' failed: {detail}")]
@@ -132,6 +136,9 @@ impl<R: CommandRunner> Runtime<R> {
     }
 
     pub fn is_running(&self, name: &str) -> Option<u32> {
+        if validate_profile_name(name).is_err() {
+            return None;
+        }
         let pid = read_pid_file(&self.pid_file(name)).ok().flatten()?;
         if self.runner.is_openvpn_running(pid) {
             Some(pid)
@@ -146,6 +153,8 @@ impl<R: CommandRunner> Runtime<R> {
         timeout: Duration,
         on_tick: &mut dyn FnMut(),
     ) -> Result<UpOutcome, RuntimeError> {
+        validate_profile_name(&profile.name)
+            .map_err(|_| RuntimeError::InvalidProfileName(profile.name.clone()))?;
         validate_profile_files(profile)?;
 
         if let Some(pid) = self.is_running(&profile.name) {
@@ -159,6 +168,25 @@ impl<R: CommandRunner> Runtime<R> {
         self.sudo_rm_f(&pid_path)?;
         self.sudo_rm_f(&log_path)?;
 
+        // Pre-create readable log file before launching OpenVPN so polling never races
+        // against root-only 0600 file creation.
+        let install_log = self.runner.run(
+            "sudo",
+            &[
+                "install".to_string(),
+                "-m".to_string(),
+                "644".to_string(),
+                "/dev/null".to_string(),
+                log_path.to_string_lossy().into_owned(),
+            ],
+        )?;
+        if !install_log.success {
+            return Err(RuntimeError::CommandFailed {
+                command: "sudo install -m 644".to_string(),
+                detail: install_log.stderr.trim().to_string(),
+            });
+        }
+
         let mut openvpn_cmd = vec!["openvpn".to_string()];
         openvpn_cmd.extend(build_openvpn_args(profile, &pid_path, &log_path));
         let launch = self.runner.run("sudo", &openvpn_cmd)?;
@@ -168,16 +196,6 @@ impl<R: CommandRunner> Runtime<R> {
                 detail: launch.stderr.trim().to_string(),
             });
         }
-
-        // Best-effort chmod so unprivileged polling/status can read the log directly.
-        let _ = self.runner.run(
-            "sudo",
-            &[
-                "chmod".to_string(),
-                "644".to_string(),
-                log_path.to_string_lossy().into_owned(),
-            ],
-        );
 
         let step_ms = self.poll_interval.as_millis().max(1);
         let max_ticks = (timeout.as_millis() / step_ms).max(1);
@@ -244,6 +262,8 @@ impl<R: CommandRunner> Runtime<R> {
     }
 
     pub fn down(&self, name: &str, force: bool) -> Result<DownOutcome, RuntimeError> {
+        validate_profile_name(name)
+            .map_err(|_| RuntimeError::InvalidProfileName(name.to_string()))?;
         let Some(pid) = self.is_running(name) else {
             return Ok(DownOutcome::NotRunning);
         };
@@ -331,7 +351,7 @@ impl<R: CommandRunner> Runtime<R> {
     }
 
     fn sudo_rm_f(&self, path: &Path) -> Result<(), RuntimeError> {
-        let _ = self.runner.run(
+        let out = self.runner.run(
             "sudo",
             &[
                 "rm".to_string(),
@@ -339,14 +359,26 @@ impl<R: CommandRunner> Runtime<R> {
                 path.to_string_lossy().into_owned(),
             ],
         )?;
+        if !out.success {
+            return Err(RuntimeError::CommandFailed {
+                command: "sudo rm -f".to_string(),
+                detail: out.stderr.trim().to_string(),
+            });
+        }
         Ok(())
     }
 
     fn send_signal(&self, pid: u32, signal: &str) -> Result<(), RuntimeError> {
-        let _ = self.runner.run(
+        let out = self.runner.run(
             "sudo",
             &["kill".to_string(), signal.to_string(), pid.to_string()],
         )?;
+        if !out.success && self.runner.is_openvpn_running(pid) {
+            return Err(RuntimeError::CommandFailed {
+                command: format!("sudo kill {signal}"),
+                detail: out.stderr.trim().to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -427,7 +459,7 @@ impl<R: CommandRunner> Runtime<R> {
     }
 }
 
-fn validate_profile_files(profile: &ResolvedProfile) -> Result<(), RuntimeError> {
+pub fn validate_profile_files(profile: &ResolvedProfile) -> Result<Vec<PathBuf>, RuntimeError> {
     let mut paths: Vec<&Path> = vec![profile.config.as_path()];
     for opt in [
         &profile.ca,
@@ -442,13 +474,15 @@ fn validate_profile_files(profile: &ResolvedProfile) -> Result<(), RuntimeError>
         paths.push(opt.as_path());
     }
 
+    let mut unreadable = Vec::new();
     for path in paths {
         match check_file(path) {
-            FileCheck::Ok | FileCheck::PermissionDenied => {}
+            FileCheck::Ok => {}
+            FileCheck::PermissionDenied => unreadable.push(path.to_path_buf()),
             FileCheck::Missing => return Err(RuntimeError::MissingFile(path.to_path_buf())),
         }
     }
-    Ok(())
+    Ok(unreadable)
 }
 
 #[cfg(test)]
@@ -464,6 +498,7 @@ mod tests {
         commands: RefCell<Vec<(String, Vec<String>)>>,
         running_pids: RefCell<HashSet<u32>>,
         ignore_sigterm: RefCell<bool>,
+        fail_sudo_kill: RefCell<bool>,
         launch_pid: u32,
         launch_log: RefCell<String>,
         ip_output: RefCell<String>,
@@ -475,6 +510,7 @@ mod tests {
                 commands: RefCell::new(Vec::new()),
                 running_pids: RefCell::new(HashSet::new()),
                 ignore_sigterm: RefCell::new(false),
+                fail_sudo_kill: RefCell::new(false),
                 launch_pid,
                 launch_log: RefCell::new(launch_log.to_string()),
                 ip_output: RefCell::new(
@@ -510,6 +546,13 @@ mod tests {
             }
 
             if program == "sudo" && args.first().map(String::as_str) == Some("kill") {
+                if *self.fail_sudo_kill.borrow() {
+                    return Ok(CmdOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: "sudo: a password is required".to_string(),
+                    });
+                }
                 let sig = args.get(1).map(String::as_str).unwrap_or("");
                 let pid: u32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0);
                 if sig == "-KILL" || (sig == "-TERM" && !*self.ignore_sigterm.borrow()) {
@@ -794,5 +837,70 @@ mod tests {
         let stopped = rt.status("huracan", 10);
         assert_eq!(stopped.pid, None);
         assert!(stopped.recent_logs.is_empty());
+    }
+
+    #[test]
+    fn down_rejects_invalid_profile_name() {
+        let run_dir = TempDir::new().unwrap();
+        let runner = FakeRunner::new(1, "");
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        assert!(matches!(
+            rt.down("../evil", false),
+            Err(RuntimeError::InvalidProfileName(_))
+        ));
+        assert!(rt.runner.commands.borrow().is_empty());
+    }
+
+    #[test]
+    fn down_propagates_sudo_kill_failure() {
+        let run_dir = TempDir::new().unwrap();
+        fs::write(run_dir.path().join("serpro.pid"), "500\n").unwrap();
+        let runner = FakeRunner::new(500, "");
+        runner.running_pids.borrow_mut().insert(500);
+        *runner.fail_sudo_kill.borrow_mut() = true;
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        assert!(matches!(
+            rt.down("serpro", false),
+            Err(RuntimeError::CommandFailed { .. })
+        ));
+    }
+
+    #[test]
+    fn up_precreates_readable_log_before_launching_openvpn() {
+        let run_dir = TempDir::new().unwrap();
+        let cfg_dir = TempDir::new().unwrap();
+        let log = "TUN/TAP device tun1 opened\nInitialization Sequence Completed\n";
+        let runner = FakeRunner::new(1234, log);
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+        let profile = dummy_profile(&cfg_dir, "serpro");
+
+        rt.up(&profile, Duration::from_secs(5), &mut || {}).unwrap();
+        let cmds = rt.runner.commands.borrow();
+        let install_log_pos = cmds.iter().position(|(p, a)| {
+            p == "sudo"
+                && a.first().map(String::as_str) == Some("install")
+                && a.iter().any(|x| x == "644")
+        });
+        let openvpn_pos = cmds
+            .iter()
+            .position(|(p, a)| p == "sudo" && a.first().map(String::as_str) == Some("openvpn"));
+        assert!(
+            install_log_pos.is_some() && openvpn_pos.is_some() && install_log_pos < openvpn_pos,
+            "expected log pre-creation before openvpn launch, cmds: {cmds:?}"
+        );
     }
 }
