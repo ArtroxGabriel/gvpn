@@ -98,6 +98,32 @@ gvpn config remove work
 
 # Remove a profile and delete profiles/work/
 gvpn config remove work --purge
+
+# Print config root or a profile's directory (for quick navigation/editing)
+cd "$(gvpn config path)"
+cd "$(gvpn cfg path work)"
+```
+
+### Shortcuts & Aliases
+
+- Top-level: `cfg` (`config`), `st` (`status`), `dn` (`down`), `comp` (`completions`)
+- Under `config`: `a` (`add`), `ls` (`list`), `sh` (`show`), `rm` (`remove`), `dir` / `p` (`path`)
+
+Example: `gvpn cfg ls -a`, `gvpn st`, `gvpn dn work`.
+
+### Shell Completions
+
+Generate native shell completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:
+
+```bash
+# Bash (~/.bashrc)
+eval "$(gvpn completions bash)"
+
+# Zsh (~/.zshrc)
+eval "$(gvpn completions zsh)"
+
+# Fish (~/.config/fish/completions/gvpn.fish)
+gvpn completions fish > ~/.config/fish/completions/gvpn.fish
 ```
 
 ### Connect, Inspect & Disconnect

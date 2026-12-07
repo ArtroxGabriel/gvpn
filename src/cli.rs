@@ -2,7 +2,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 
 use crate::config::{
     AddProfileRequest, ConfigStore, FileCheck, ResolvedProfile, check_file,
@@ -24,11 +25,13 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage VPN profiles in config.toml
+    #[command(visible_alias = "cfg")]
     Config {
         #[command(subcommand)]
         action: ConfigAction,
     },
     /// Start an OpenVPN profile and verify connection
+    #[command(alias = "open")]
     Up {
         /// Profile name
         name: String,
@@ -37,14 +40,22 @@ pub enum Command {
         timeout: u64,
     },
     /// Stop one or all running OpenVPN profiles
+    #[command(visible_alias = "dn", alias = "close")]
     Down(DownArgs),
     /// Show status for one or all configured profiles
+    #[command(visible_alias = "st")]
     Status {
         /// Optional profile name (omit for summary table of all profiles)
         name: Option<String>,
         /// Number of recent log lines to show for single-profile status
         #[arg(long, default_value_t = 10)]
         lines: usize,
+    },
+    /// Generate shell completion script
+    #[command(visible_alias = "comp")]
+    Completions {
+        /// Target shell (bash, zsh, fish, elvish, powershell)
+        shell: Shell,
     },
 }
 
@@ -64,6 +75,7 @@ pub struct DownArgs {
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
     /// Add or update a VPN profile
+    #[command(visible_alias = "a")]
     Add {
         /// Profile name ([a-zA-Z0-9_-]{1,64})
         name: String,
@@ -99,23 +111,32 @@ pub enum ConfigAction {
         force: bool,
     },
     /// List configured profiles
+    #[command(visible_alias = "ls")]
     List {
         /// Also list removed profile directories whose files were kept
         #[arg(short = 'a', long)]
         all: bool,
     },
     /// Show resolved paths and checks for a profile
+    #[command(visible_alias = "sh")]
     Show {
         /// Profile name
         name: String,
     },
     /// Remove a profile from config.toml
+    #[command(visible_alias = "rm")]
     Remove {
         /// Profile name
         name: String,
         /// Also delete ~/.config/gvpn/profiles/<name>/
         #[arg(long)]
         purge: bool,
+    },
+    /// Print the config root or a profile's directory path (use with `cd "$(gvpn cfg path [name])"`)
+    #[command(visible_alias = "dir", alias = "p")]
+    Path {
+        /// Optional profile name (omit for ~/.config/gvpn)
+        name: Option<String>,
     },
 }
 
@@ -133,6 +154,11 @@ pub fn run_cli<R: CommandRunner>(
         Command::Down(args) => handle_down(args, store, runtime, ui, out, err),
         Command::Status { name, lines } => {
             handle_status(name.as_deref(), lines, store, runtime, ui, out, err)
+        }
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            generate(shell, &mut cmd, "gvpn", out);
+            0
         }
     }
 }
@@ -303,6 +329,18 @@ fn handle_config<R: CommandRunner>(
                     1
                 }
             }
+        }
+        ConfigAction::Path { name } => {
+            if let Some(name) = name {
+                if let Err(e) = validate_profile_name(&name) {
+                    let _ = writeln!(err, "{}", ui.err(&format!("Error: {e}")));
+                    return 1;
+                }
+                let _ = writeln!(out, "{}", store.profile_dir(&name).display());
+            } else {
+                let _ = writeln!(out, "{}", store.root().display());
+            }
+            0
         }
     }
 }
@@ -962,5 +1000,88 @@ mod tests {
         assert_eq!(code, 0);
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains(&ui.warn(&format!("{:<10}", "STOPPED"))));
+    }
+
+    #[test]
+    fn command_aliases_parse_and_execute() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        let (code, _, err) = exec(
+            &["gvpn", "cfg", "a", "work", "--config", "work.ovpn"],
+            &store,
+            &rt,
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+
+        let (code, out, _) = exec(&["gvpn", "cfg", "ls"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(out.contains("work"));
+
+        let (code, out, _) = exec(&["gvpn", "cfg", "sh", "work"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(out.contains("work.ovpn"));
+
+        let (code, out, _) = exec(&["gvpn", "st"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(out.contains("work"));
+
+        let (code, out, _) = exec(&["gvpn", "dn", "work"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(out.contains("not running"));
+
+        let (code, _, _) = exec(&["gvpn", "cfg", "rm", "work"], &store, &rt);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn config_path_prints_root_or_profile_dir_and_rejects_invalid_names() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        let (code, out, _) = exec(&["gvpn", "cfg", "path"], &store, &rt);
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), cfg.path().to_string_lossy());
+
+        let (code, out, _) = exec(&["gvpn", "cfg", "dir", "work"], &store, &rt);
+        assert_eq!(code, 0);
+        assert_eq!(
+            out.trim(),
+            cfg.path().join("profiles").join("work").to_string_lossy()
+        );
+
+        let (code, _, err) = exec(&["gvpn", "cfg", "path", "../evil"], &store, &rt);
+        assert_ne!(code, 0);
+        assert!(err.contains("invalid profile name"));
+    }
+
+    #[test]
+    fn completions_generates_shell_scripts() {
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        for shell in ["bash", "zsh", "fish"] {
+            let (code, out, err) = exec(&["gvpn", "completions", shell], &store, &rt);
+            assert_eq!(code, 0, "shell={shell}, stderr={err}");
+            assert!(out.contains("gvpn"), "shell={shell} output missing gvpn");
+        }
     }
 }
