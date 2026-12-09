@@ -1,15 +1,17 @@
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
 use crate::config::{FileCheck, ResolvedProfile, check_file, validate_profile_name};
 use crate::net::{InterfaceInfo, parse_ip_brief};
 use crate::openvpn::{
-    LogState, build_openvpn_args, extract_tun_device, parse_log_state, tail_lines,
+    LogState, build_openvpn_args_with_askpass, extract_tun_device, parse_log_state, tail_lines,
 };
 use crate::process::{is_openvpn_pid, read_pid_file};
 
@@ -38,6 +40,8 @@ pub enum RuntimeError {
     TerminateTimeout { profile: String, pid: u32 },
     #[error("failed to force-stop VPN process for '{profile}' (PID: {pid})")]
     ForceStopFailed { profile: String, pid: u32 },
+    #[error("interrupted while connecting '{profile}'")]
+    Interrupted { profile: String },
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -161,6 +165,17 @@ impl<R: CommandRunner> Runtime<R> {
         timeout: Duration,
         on_tick: &mut dyn FnMut(),
     ) -> Result<UpOutcome, RuntimeError> {
+        self.up_with_options(profile, timeout, None, None, on_tick)
+    }
+
+    pub fn up_with_options(
+        &self,
+        profile: &ResolvedProfile,
+        timeout: Duration,
+        askpass_pin: Option<&str>,
+        interrupted: Option<&AtomicBool>,
+        on_tick: &mut dyn FnMut(),
+    ) -> Result<UpOutcome, RuntimeError> {
         validate_profile_name(&profile.name)
             .map_err(|_| RuntimeError::InvalidProfileName(profile.name.clone()))?;
         validate_profile_files(profile)?;
@@ -175,6 +190,11 @@ impl<R: CommandRunner> Runtime<R> {
         let log_path = self.log_file(&profile.name);
         self.sudo_rm_f(&pid_path)?;
         self.sudo_rm_f(&log_path)?;
+
+        let askpass_file = match askpass_pin {
+            Some(pin) => Some(SecretTempFile::create(pin)?),
+            None => None,
+        };
 
         // Pre-create readable log file before launching OpenVPN so polling never races
         // against root-only 0600 file creation.
@@ -196,9 +216,13 @@ impl<R: CommandRunner> Runtime<R> {
         }
 
         let mut openvpn_cmd = vec!["openvpn".to_string()];
-        openvpn_cmd.extend(build_openvpn_args(profile, &pid_path, &log_path));
-        // Run interactively with inherited TTY so sudo password and PKCS#12 PIN
-        // prompts work cleanly before OpenVPN daemonizes.
+        openvpn_cmd.extend(build_openvpn_args_with_askpass(
+            profile,
+            &pid_path,
+            &log_path,
+            askpass_file.as_ref().map(SecretTempFile::path),
+        ));
+        // Run interactively with inherited TTY so sudo password prompts work cleanly.
         let launched = self.runner.run_interactive("sudo", &openvpn_cmd)?;
         if !launched {
             let snippet = self.read_log_tail(&log_path, FAILURE_LOG_SNIPPET_LINES);
@@ -220,6 +244,13 @@ impl<R: CommandRunner> Runtime<R> {
         let mut observed_pid: Option<u32> = None;
 
         for tick in 0..max_ticks {
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                self.cleanup_failed_launch(&profile.name, observed_pid, true);
+                return Err(RuntimeError::Interrupted {
+                    profile: profile.name.clone(),
+                });
+            }
+
             if observed_pid.is_none() {
                 observed_pid = read_pid_file(&pid_path).ok().flatten();
             }
@@ -252,7 +283,7 @@ impl<R: CommandRunner> Runtime<R> {
                         });
                     }
                     LogState::Failed { reason } => {
-                        self.cleanup_failed_launch(&profile.name, observed_pid);
+                        self.cleanup_failed_launch(&profile.name, observed_pid, false);
                         let snippet = self.read_log_tail(&log_path, FAILURE_LOG_SNIPPET_LINES);
                         return Err(RuntimeError::ConnectionFailed {
                             profile: profile.name.clone(),
@@ -267,10 +298,16 @@ impl<R: CommandRunner> Runtime<R> {
             if tick > 0 && tick % 4 == 0 {
                 on_tick();
             }
+            if interrupted.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                self.cleanup_failed_launch(&profile.name, observed_pid, true);
+                return Err(RuntimeError::Interrupted {
+                    profile: profile.name.clone(),
+                });
+            }
             self.runner.sleep(self.poll_interval);
         }
 
-        self.cleanup_failed_launch(&profile.name, observed_pid);
+        self.cleanup_failed_launch(&profile.name, observed_pid, false);
         let snippet = self.read_log_tail(&log_path, FAILURE_LOG_SNIPPET_LINES);
         Err(RuntimeError::ConnectionFailed {
             profile: profile.name.clone(),
@@ -412,13 +449,21 @@ impl<R: CommandRunner> Runtime<R> {
         !self.runner.is_openvpn_running(pid)
     }
 
-    fn cleanup_failed_launch(&self, name: &str, observed_pid: Option<u32>) {
+    fn cleanup_failed_launch(&self, name: &str, observed_pid: Option<u32>, force_fallback: bool) {
         let pid = observed_pid.or_else(|| self.is_running(name));
         if let Some(pid) = pid
             && self.runner.is_openvpn_running(pid)
         {
             let _ = self.send_signal(pid, "-TERM");
-            let _ = self.await_exit(pid, GRACEFUL_STOP_TIMEOUT);
+            let grace = if force_fallback {
+                FORCE_STOP_TIMEOUT
+            } else {
+                GRACEFUL_STOP_TIMEOUT
+            };
+            if !self.await_exit(pid, grace) && force_fallback {
+                let _ = self.send_signal(pid, "-KILL");
+                let _ = self.await_exit(pid, FORCE_STOP_TIMEOUT);
+            }
         }
         let _ = self.sudo_rm_f(&self.pid_file(name));
     }
@@ -504,6 +549,50 @@ pub fn validate_profile_files(profile: &ResolvedProfile) -> Result<Vec<PathBuf>,
     Ok(unreadable)
 }
 
+/// Temporary `0600` file for passing a PKCS#12 PIN via OpenVPN `--askpass`.
+/// Overwrites contents with zeros and unlinks on drop.
+struct SecretTempFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl SecretTempFile {
+    fn create(secret: &str) -> std::io::Result<Self> {
+        let content = format!("{secret}\n");
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path =
+            std::env::temp_dir().join(format!("gvpn-askpass-{}-{nanos}.tmp", std::process::id()));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        Ok(Self {
+            path,
+            len: content.len(),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for SecretTempFile {
+    fn drop(&mut self) {
+        if let Ok(mut file) = OpenOptions::new().write(true).open(&self.path) {
+            let _ = file.write_all(&vec![0u8; self.len]);
+            let _ = file.sync_all();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -516,6 +605,9 @@ mod tests {
     struct FakeRunner {
         commands: RefCell<Vec<(String, Vec<String>)>>,
         interactive_commands: RefCell<Vec<(String, Vec<String>)>>,
+        observed_askpass_path: RefCell<Option<PathBuf>>,
+        observed_askpass_content: RefCell<Option<String>>,
+        observed_askpass_mode: RefCell<Option<u32>>,
         running_pids: RefCell<HashSet<u32>>,
         ignore_sigterm: RefCell<bool>,
         fail_sudo_kill: RefCell<bool>,
@@ -529,6 +621,9 @@ mod tests {
             Self {
                 commands: RefCell::new(Vec::new()),
                 interactive_commands: RefCell::new(Vec::new()),
+                observed_askpass_path: RefCell::new(None),
+                observed_askpass_content: RefCell::new(None),
+                observed_askpass_mode: RefCell::new(None),
                 running_pids: RefCell::new(HashSet::new()),
                 ignore_sigterm: RefCell::new(false),
                 fail_sudo_kill: RefCell::new(false),
@@ -557,6 +652,16 @@ mod tests {
                     && let Some(log_path) = args.get(pos + 1)
                 {
                     fs::write(log_path, self.launch_log.borrow().as_str())?;
+                }
+                if let Some(pos) = args.iter().position(|a| a == "--askpass")
+                    && let Some(askpass_path) = args.get(pos + 1)
+                {
+                    let p = PathBuf::from(askpass_path);
+                    *self.observed_askpass_content.borrow_mut() = fs::read_to_string(&p).ok();
+                    *self.observed_askpass_mode.borrow_mut() = fs::metadata(&p)
+                        .ok()
+                        .map(|m| m.permissions().mode() & 0o777);
+                    *self.observed_askpass_path.borrow_mut() = Some(p);
                 }
                 self.running_pids.borrow_mut().insert(self.launch_pid);
                 return Ok(CmdOutput {
@@ -956,5 +1061,76 @@ mod tests {
                 .any(|(p, a)| p == "sudo" && a.first().map(String::as_str) == Some("openvpn")),
             "expected sudo openvpn to run interactively for TTY prompts (sudo/PIN)"
         );
+    }
+
+    #[test]
+    fn up_with_askpass_pin_creates_0600_file_passes_flag_and_cleans_up() {
+        let run_dir = TempDir::new().unwrap();
+        let cfg_dir = TempDir::new().unwrap();
+        let log = "DCO device tun1 opened\nInitialization Sequence Completed\n";
+        let runner = FakeRunner::new(1234, log);
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+        let profile = dummy_profile(&cfg_dir, "serpro");
+
+        rt.up_with_options(
+            &profile,
+            Duration::from_secs(5),
+            Some("secret-pin"),
+            None,
+            &mut || {},
+        )
+        .unwrap();
+
+        let captured_path = rt
+            .runner
+            .observed_askpass_path
+            .borrow()
+            .clone()
+            .expect("expected --askpass path to be passed to openvpn");
+        assert_eq!(
+            rt.runner.observed_askpass_content.borrow().as_deref(),
+            Some("secret-pin\n")
+        );
+        assert_eq!(*rt.runner.observed_askpass_mode.borrow(), Some(0o600));
+        assert!(
+            !captured_path.exists(),
+            "temporary askpass file must be deleted after up finishes"
+        );
+    }
+
+    #[test]
+    fn up_cleans_up_openvpn_process_when_interrupted_by_ctrl_c() {
+        let run_dir = TempDir::new().unwrap();
+        let cfg_dir = TempDir::new().unwrap();
+        // Connecting log that never finishes
+        let log = "DCO device tun1 opened\n";
+        let runner = FakeRunner::new(9876, log);
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+        let profile = dummy_profile(&cfg_dir, "serpro");
+        let interrupted = AtomicBool::new(false);
+
+        let err = rt
+            .up_with_options(
+                &profile,
+                Duration::from_secs(5),
+                None,
+                Some(&interrupted),
+                &mut || {
+                    interrupted.store(true, Ordering::SeqCst);
+                },
+            )
+            .unwrap_err();
+
+        assert!(matches!(err, RuntimeError::Interrupted { .. }));
+        assert!(rt.is_running("serpro").is_none());
+        assert!(!run_dir.path().join("serpro.pid").exists());
     }
 }

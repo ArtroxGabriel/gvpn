@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -154,9 +155,35 @@ pub fn run_cli<R: CommandRunner>(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    run_cli_with_hooks(cli, store, runtime, ui, out, err, None, &|_| {
+        Ok(String::new())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_with_hooks<R: CommandRunner>(
+    cli: Cli,
+    store: &ConfigStore,
+    runtime: &Runtime<R>,
+    ui: &Ui,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    interrupted: Option<&AtomicBool>,
+    prompt_pin: &dyn Fn(&str) -> std::io::Result<String>,
+) -> i32 {
     match cli.command {
         Command::Config { action } => handle_config(action, store, runtime, ui, out, err),
-        Command::Up { name, timeout } => handle_up(&name, timeout, store, runtime, ui, out, err),
+        Command::Up { name, timeout } => handle_up(
+            &name,
+            timeout,
+            store,
+            runtime,
+            ui,
+            out,
+            err,
+            interrupted,
+            prompt_pin,
+        ),
         Command::Down(args) => handle_down(args, store, runtime, ui, out, err),
         Command::Status { name, lines } => {
             handle_status(name.as_deref(), lines, store, runtime, ui, out, err)
@@ -357,6 +384,7 @@ fn handle_config<R: CommandRunner>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_up<R: CommandRunner>(
     name: &str,
     timeout: u64,
@@ -365,6 +393,8 @@ fn handle_up<R: CommandRunner>(
     ui: &Ui,
     out: &mut dyn Write,
     err: &mut dyn Write,
+    interrupted: Option<&AtomicBool>,
+    prompt_pin: &dyn Fn(&str) -> std::io::Result<String>,
 ) -> i32 {
     let profile = match store.get_resolved(name) {
         Ok(p) => p,
@@ -404,6 +434,19 @@ fn handle_up<R: CommandRunner>(
 
     print_secret_warnings(&profile, ui, err);
 
+    let askpass_pin = if profile.pkcs12.is_some() {
+        let prompt = format!("Enter PIN for '{name}' PKCS#12 certificate: ");
+        match prompt_pin(&prompt) {
+            Ok(pin) => Some(pin),
+            Err(e) => {
+                let _ = writeln!(err, "{}", ui.err(&format!("Error reading PIN: {e}")));
+                return 130;
+            }
+        }
+    } else {
+        None
+    };
+
     let _ = writeln!(
         out,
         "{}",
@@ -421,7 +464,13 @@ fn handle_up<R: CommandRunner>(
         let _ = out.flush();
     };
 
-    match runtime.up(&profile, Duration::from_secs(timeout), &mut on_tick) {
+    match runtime.up_with_options(
+        &profile,
+        Duration::from_secs(timeout),
+        askpass_pin.as_deref(),
+        interrupted,
+        &mut on_tick,
+    ) {
         Ok(UpOutcome::AlreadyRunning { pid }) => {
             if verifying_started {
                 let _ = writeln!(out);
@@ -455,6 +504,17 @@ fn handle_up<R: CommandRunner>(
             details.push(')');
             let _ = writeln!(out, "{}", ui.ok(&details));
             0
+        }
+        Err(RuntimeError::Interrupted { .. }) => {
+            if verifying_started {
+                let _ = writeln!(out);
+            }
+            let _ = writeln!(
+                err,
+                "{}",
+                ui.ewarn(&format!("Interrupted; stopped OpenVPN for '{name}'."))
+            );
+            130
         }
         Err(RuntimeError::ConnectionFailed {
             reason,

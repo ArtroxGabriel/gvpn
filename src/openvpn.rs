@@ -14,6 +14,15 @@ pub fn build_openvpn_args(
     pid_file: &Path,
     log_file: &Path,
 ) -> Vec<String> {
+    build_openvpn_args_with_askpass(profile, pid_file, log_file, None)
+}
+
+pub fn build_openvpn_args_with_askpass(
+    profile: &ResolvedProfile,
+    pid_file: &Path,
+    log_file: &Path,
+    askpass_file: Option<&Path>,
+) -> Vec<String> {
     let mut args = vec![
         "--cd".to_string(),
         profile.working_dir.to_string_lossy().into_owned(),
@@ -44,6 +53,10 @@ pub fn build_openvpn_args(
     if let Some(pkcs12) = &profile.pkcs12 {
         args.push("--pkcs12".to_string());
         args.push(pkcs12.to_string_lossy().into_owned());
+    }
+    if let Some(askpass) = askpass_file {
+        args.push("--askpass".to_string());
+        args.push(askpass.to_string_lossy().into_owned());
     }
 
     args.extend(profile.extra_args.iter().cloned());
@@ -83,6 +96,13 @@ pub fn parse_log_state(log_contents: &str) -> LogState {
         if line.contains("AUTH_FAILED") {
             return LogState::Failed {
                 reason: "authentication failed (AUTH_FAILED)".to_string(),
+            };
+        }
+        if line.contains("private key password verification failed")
+            || line.contains("PKCS12_parse failed")
+        {
+            return LogState::Failed {
+                reason: "incorrect PKCS#12 PIN / private key password".to_string(),
             };
         }
         if line.contains("Exiting due to fatal error") {
@@ -261,5 +281,27 @@ Mon Dec 07 08:20:03 2026 Initialization Sequence Completed
                 ]),
             "expected --pkcs12 in {args:?}"
         );
+
+        let args_with_askpass = build_openvpn_args_with_askpass(
+            &serpro,
+            Path::new("/run/gvpn/serpro.pid"),
+            Path::new("/run/gvpn/serpro.log"),
+            Some(Path::new("/tmp/gvpn-askpass.tmp")),
+        );
+        assert!(
+            args_with_askpass
+                .windows(2)
+                .any(|w| w == ["--askpass", "/tmp/gvpn-askpass.tmp"]),
+            "expected --askpass in {args_with_askpass:?}"
+        );
+    }
+
+    #[test]
+    fn parses_wrong_pkcs12_pin_error() {
+        let log = "2026-12-09 14:32:31 Error: private key password verification failed\n";
+        match parse_log_state(log) {
+            LogState::Failed { reason } => assert!(reason.contains("PIN")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }

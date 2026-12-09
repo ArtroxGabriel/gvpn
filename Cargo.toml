@@ -10,7 +10,9 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+ctrlc = "3"
 owo-colors = "4"
+rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "0.8"
