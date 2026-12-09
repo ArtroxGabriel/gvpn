@@ -72,44 +72,50 @@ pub struct DownArgs {
     pub force: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct ConfigAddArgs {
+    /// Profile name ([a-zA-Z0-9_-]{1,64})
+    pub name: String,
+    /// Path to .ovpn / .conf file
+    #[arg(long)]
+    pub config: PathBuf,
+    /// Optional CA certificate path (--ca)
+    #[arg(long)]
+    pub ca: Option<PathBuf>,
+    /// Optional credentials file path (--auth-user-pass)
+    #[arg(long = "auth")]
+    pub auth_user_pass: Option<PathBuf>,
+    /// Optional client certificate path (--cert)
+    #[arg(long)]
+    pub cert: Option<PathBuf>,
+    /// Optional client key path (--key)
+    #[arg(long)]
+    pub key: Option<PathBuf>,
+    /// Optional tls-crypt key path (--tls-crypt)
+    #[arg(long = "tls-crypt")]
+    pub tls_crypt: Option<PathBuf>,
+    /// Optional PKCS#12 (.pfx/.p12) bundle path (--pkcs12 / --pfx)
+    #[arg(long, alias = "pfx")]
+    pub pkcs12: Option<PathBuf>,
+    /// Optional working directory (--cd); defaults to config parent dir
+    #[arg(long = "working-dir")]
+    pub working_dir: Option<PathBuf>,
+    /// Extra raw OpenVPN arguments
+    #[arg(long = "extra-arg")]
+    pub extra_args: Vec<String>,
+    /// Copy specified files into ~/.config/gvpn/profiles/<name>/
+    #[arg(long)]
+    pub copy: bool,
+    /// Overwrite an existing profile
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigAction {
     /// Add or update a VPN profile
     #[command(visible_alias = "a")]
-    Add {
-        /// Profile name ([a-zA-Z0-9_-]{1,64})
-        name: String,
-        /// Path to .ovpn / .conf file
-        #[arg(long)]
-        config: PathBuf,
-        /// Optional CA certificate path (--ca)
-        #[arg(long)]
-        ca: Option<PathBuf>,
-        /// Optional credentials file path (--auth-user-pass)
-        #[arg(long = "auth")]
-        auth_user_pass: Option<PathBuf>,
-        /// Optional client certificate path (--cert)
-        #[arg(long)]
-        cert: Option<PathBuf>,
-        /// Optional client key path (--key)
-        #[arg(long)]
-        key: Option<PathBuf>,
-        /// Optional tls-crypt key path (--tls-crypt)
-        #[arg(long = "tls-crypt")]
-        tls_crypt: Option<PathBuf>,
-        /// Optional working directory (--cd); defaults to config parent dir
-        #[arg(long = "working-dir")]
-        working_dir: Option<PathBuf>,
-        /// Extra raw OpenVPN arguments
-        #[arg(long = "extra-arg")]
-        extra_args: Vec<String>,
-        /// Copy specified files into ~/.config/gvpn/profiles/<name>/
-        #[arg(long)]
-        copy: bool,
-        /// Overwrite an existing profile
-        #[arg(long)]
-        force: bool,
-    },
+    Add(Box<ConfigAddArgs>),
     /// List configured profiles
     #[command(visible_alias = "ls")]
     List {
@@ -172,19 +178,21 @@ fn handle_config<R: CommandRunner>(
     err: &mut dyn Write,
 ) -> i32 {
     match action {
-        ConfigAction::Add {
-            name,
-            config,
-            ca,
-            auth_user_pass,
-            cert,
-            key,
-            tls_crypt,
-            working_dir,
-            extra_args,
-            copy,
-            force,
-        } => {
+        ConfigAction::Add(args) => {
+            let ConfigAddArgs {
+                name,
+                config,
+                ca,
+                auth_user_pass,
+                cert,
+                key,
+                tls_crypt,
+                pkcs12,
+                working_dir,
+                extra_args,
+                copy,
+                force,
+            } = *args;
             let req = AddProfileRequest {
                 name: name.clone(),
                 config,
@@ -193,6 +201,7 @@ fn handle_config<R: CommandRunner>(
                 cert,
                 key,
                 tls_crypt,
+                pkcs12,
                 working_dir,
                 extra_args,
                 copy,
@@ -287,6 +296,9 @@ fn handle_config<R: CommandRunner>(
             }
             if let Some(p) = &profile.tls_crypt {
                 print_path_line("TLS-Crypt:", p, ui, out);
+            }
+            if let Some(p) = &profile.pkcs12 {
+                print_path_line("PKCS12:", p, ui, out);
             }
             if !profile.extra_args.is_empty() {
                 let _ = writeln!(
@@ -807,6 +819,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: false,
@@ -840,6 +853,7 @@ mod tests {
                     cert: None,
                     key: None,
                     tls_crypt: None,
+                    pkcs12: None,
                     working_dir: None,
                     extra_args: vec![],
                     copy: false,
@@ -883,6 +897,7 @@ mod tests {
                     cert: None,
                     key: None,
                     tls_crypt: None,
+                    pkcs12: None,
                     working_dir: None,
                     extra_args: vec![],
                     copy: false,
@@ -946,6 +961,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: false,
@@ -980,6 +996,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: false,
@@ -1083,5 +1100,45 @@ mod tests {
             assert_eq!(code, 0, "shell={shell}, stderr={err}");
             assert!(out.contains("gvpn"), "shell={shell} output missing gvpn");
         }
+    }
+
+    #[test]
+    fn config_add_accepts_pfx_alias_and_show_displays_pkcs12() {
+        let src = TempDir::new().unwrap();
+        let cfg = TempDir::new().unwrap();
+        let run = TempDir::new().unwrap();
+        let conf = src.path().join("serpro.conf");
+        let pfx = src.path().join("client.pfx");
+        fs::write(&conf, "client\n").unwrap();
+        fs::write(&pfx, "pfx").unwrap();
+
+        let store = ConfigStore::new(cfg.path().to_path_buf());
+        let rt = Runtime::with_poll_interval(
+            StubRunner::new(),
+            run.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+
+        let (code, _, err) = exec(
+            &[
+                "gvpn",
+                "cfg",
+                "a",
+                "serpro",
+                "--config",
+                conf.to_str().unwrap(),
+                "--pfx",
+                pfx.to_str().unwrap(),
+                "--copy",
+            ],
+            &store,
+            &rt,
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+
+        let (code, out, _) = exec(&["gvpn", "cfg", "sh", "serpro"], &store, &rt);
+        assert_eq!(code, 0);
+        assert!(out.contains("PKCS12:"));
+        assert!(out.contains("client.pfx"));
     }
 }

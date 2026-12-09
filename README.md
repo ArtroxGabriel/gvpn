@@ -81,6 +81,9 @@ gvpn config add work \
 # Reference an existing config in place (e.g., certificate + tls-crypt defined in the file)
 gvpn config add corp --config /etc/openvpn/client/corp.conf
 
+# Import a profile using a PKCS#12 (.pfx/.p12) bundle (OpenVPN prompts for the PIN on `gvpn up`)
+gvpn config add corp --config ~/vpn/corp.conf --pfx ~/vpn/client.pfx --copy
+
 # Overwrite an existing profile
 gvpn config add work --config ~/vpn/work-new.ovpn --copy --force
 

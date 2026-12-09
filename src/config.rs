@@ -57,6 +57,8 @@ pub struct ProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls_crypt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pkcs12: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
@@ -71,6 +73,7 @@ pub struct ResolvedProfile {
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub tls_crypt: Option<PathBuf>,
+    pub pkcs12: Option<PathBuf>,
     pub working_dir: PathBuf,
     pub extra_args: Vec<String>,
 }
@@ -91,6 +94,7 @@ pub struct AddProfileRequest {
     pub cert: Option<PathBuf>,
     pub key: Option<PathBuf>,
     pub tls_crypt: Option<PathBuf>,
+    pub pkcs12: Option<PathBuf>,
     pub working_dir: Option<PathBuf>,
     pub extra_args: Vec<String>,
     pub copy: bool,
@@ -197,6 +201,7 @@ impl ConfigStore {
                 .tls_crypt
                 .as_deref()
                 .map(|p| resolve_path(p, &base_dir)),
+            pkcs12: entry.pkcs12.as_deref().map(|p| resolve_path(p, &base_dir)),
             working_dir,
             extra_args: entry.extra_args.clone(),
         }
@@ -227,11 +232,12 @@ impl ConfigStore {
                 path: dest.clone(),
                 source,
             })?;
-            let ends_with_key = dest
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("key"));
-            if is_secret || ends_with_key {
+            let is_secret_ext = dest.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                e.eq_ignore_ascii_case("key")
+                    || e.eq_ignore_ascii_case("pfx")
+                    || e.eq_ignore_ascii_case("p12")
+            });
+            if is_secret || is_secret_ext {
                 fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).map_err(
                     |source| ConfigError::Io {
                         path: dest.clone(),
@@ -266,6 +272,11 @@ impl ConfigStore {
                 .transpose()?,
             tls_crypt: req
                 .tls_crypt
+                .as_deref()
+                .map(|p| store_path(p, true))
+                .transpose()?,
+            pkcs12: req
+                .pkcs12
                 .as_deref()
                 .map(|p| store_path(p, true))
                 .transpose()?,
@@ -347,9 +358,14 @@ pub fn check_file(path: &Path) -> FileCheck {
 
 pub fn check_loose_secret_permissions(profile: &ResolvedProfile) -> Vec<(PathBuf, u32)> {
     let mut warnings = Vec::new();
-    for secret in [&profile.auth_user_pass, &profile.key, &profile.tls_crypt]
-        .into_iter()
-        .flatten()
+    for secret in [
+        &profile.auth_user_pass,
+        &profile.key,
+        &profile.tls_crypt,
+        &profile.pkcs12,
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Ok(meta) = fs::metadata(secret) {
             let mode = meta.permissions().mode() & 0o777;
@@ -424,6 +440,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: Some(PathBuf::from("serpro.tls.key")),
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: false,
@@ -450,6 +467,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: false,
@@ -487,6 +505,7 @@ mod tests {
                 cert: None,
                 key: Some(key),
                 tls_crypt: Some(tls),
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: true,
@@ -546,6 +565,7 @@ mod tests {
             cert: None,
             key: None,
             tls_crypt: None,
+            pkcs12: None,
             working_dir: None,
             extra_args: vec![],
             copy: false,
@@ -575,6 +595,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: true,
@@ -596,6 +617,7 @@ mod tests {
                 cert: None,
                 key: None,
                 tls_crypt: None,
+                pkcs12: None,
                 working_dir: None,
                 extra_args: vec![],
                 copy: true,
@@ -644,6 +666,7 @@ mod tests {
             cert: None,
             key: Some(strict),
             tls_crypt: None,
+            pkcs12: None,
             working_dir: dir.path().to_path_buf(),
             extra_args: vec![],
         };
@@ -652,5 +675,48 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].0, loose);
         assert_eq!(warnings[0].1, 0o644);
+    }
+
+    #[test]
+    fn add_with_pkcs12_copy_sets_0600_and_checks_permissions() {
+        let src = TempDir::new().unwrap();
+        let cfg_dir = TempDir::new().unwrap();
+        let ovpn = src.path().join("serpro.conf");
+        let pfx = src.path().join("client.pfx");
+        fs::write(&ovpn, "client\n").unwrap();
+        fs::write(&pfx, "pfx-bytes").unwrap();
+        fs::set_permissions(&pfx, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let store = ConfigStore::new(cfg_dir.path().to_path_buf());
+        let resolved = store
+            .add(AddProfileRequest {
+                name: "serpro".into(),
+                config: ovpn,
+                ca: None,
+                auth_user_pass: None,
+                cert: None,
+                key: None,
+                tls_crypt: None,
+                pkcs12: Some(pfx),
+                working_dir: None,
+                extra_args: vec![],
+                copy: true,
+                force: false,
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.load().unwrap()["serpro"].pkcs12.as_deref(),
+            Some("client.pfx")
+        );
+        let copied_pfx = resolved.pkcs12.as_ref().expect("pkcs12 should resolve");
+        assert_eq!(
+            fs::metadata(copied_pfx).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(check_loose_secret_permissions(&resolved).is_empty());
+
+        fs::set_permissions(copied_pfx, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(check_loose_secret_permissions(&resolved).len(), 1);
     }
 }

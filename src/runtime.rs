@@ -51,6 +51,9 @@ pub struct CmdOutput {
 
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput>;
+    fn run_interactive(&self, program: &str, args: &[String]) -> std::io::Result<bool> {
+        self.run(program, args).map(|o| o.success)
+    }
     fn is_openvpn_running(&self, pid: u32) -> bool;
     fn sleep(&self, duration: Duration);
 }
@@ -66,6 +69,11 @@ impl CommandRunner for SystemRunner {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+
+    fn run_interactive(&self, program: &str, args: &[String]) -> std::io::Result<bool> {
+        let status = Command::new(program).args(args).status()?;
+        Ok(status.success())
     }
 
     fn is_openvpn_running(&self, pid: u32) -> bool {
@@ -189,11 +197,21 @@ impl<R: CommandRunner> Runtime<R> {
 
         let mut openvpn_cmd = vec!["openvpn".to_string()];
         openvpn_cmd.extend(build_openvpn_args(profile, &pid_path, &log_path));
-        let launch = self.runner.run("sudo", &openvpn_cmd)?;
-        if !launch.success {
+        // Run interactively with inherited TTY so sudo password and PKCS#12 PIN
+        // prompts work cleanly before OpenVPN daemonizes.
+        let launched = self.runner.run_interactive("sudo", &openvpn_cmd)?;
+        if !launched {
+            let snippet = self.read_log_tail(&log_path, FAILURE_LOG_SNIPPET_LINES);
+            if !snippet.is_empty() {
+                return Err(RuntimeError::ConnectionFailed {
+                    profile: profile.name.clone(),
+                    reason: "OpenVPN failed to start (check PIN or config)".to_string(),
+                    log_snippet: snippet,
+                });
+            }
             return Err(RuntimeError::CommandFailed {
                 command: "sudo openvpn".to_string(),
-                detail: launch.stderr.trim().to_string(),
+                detail: "process exited with non-zero status".to_string(),
             });
         }
 
@@ -467,6 +485,7 @@ pub fn validate_profile_files(profile: &ResolvedProfile) -> Result<Vec<PathBuf>,
         &profile.cert,
         &profile.key,
         &profile.tls_crypt,
+        &profile.pkcs12,
     ]
     .into_iter()
     .flatten()
@@ -496,6 +515,7 @@ mod tests {
 
     struct FakeRunner {
         commands: RefCell<Vec<(String, Vec<String>)>>,
+        interactive_commands: RefCell<Vec<(String, Vec<String>)>>,
         running_pids: RefCell<HashSet<u32>>,
         ignore_sigterm: RefCell<bool>,
         fail_sudo_kill: RefCell<bool>,
@@ -508,6 +528,7 @@ mod tests {
         fn new(launch_pid: u32, launch_log: &str) -> Self {
             Self {
                 commands: RefCell::new(Vec::new()),
+                interactive_commands: RefCell::new(Vec::new()),
                 running_pids: RefCell::new(HashSet::new()),
                 ignore_sigterm: RefCell::new(false),
                 fail_sudo_kill: RefCell::new(false),
@@ -595,6 +616,13 @@ mod tests {
             self.running_pids.borrow().contains(&pid)
         }
 
+        fn run_interactive(&self, program: &str, args: &[String]) -> std::io::Result<bool> {
+            self.interactive_commands
+                .borrow_mut()
+                .push((program.to_string(), args.to_vec()));
+            self.run(program, args).map(|o| o.success)
+        }
+
         fn sleep(&self, _duration: Duration) {}
     }
 
@@ -609,6 +637,7 @@ mod tests {
             cert: None,
             key: None,
             tls_crypt: None,
+            pkcs12: None,
             working_dir: dir.path().to_path_buf(),
             extra_args: vec![],
         }
@@ -674,6 +703,7 @@ mod tests {
             cert: None,
             key: None,
             tls_crypt: None,
+            pkcs12: None,
             working_dir: cfg_dir.path().to_path_buf(),
             extra_args: vec![],
         };
@@ -701,6 +731,7 @@ mod tests {
             cert: None,
             key: None,
             tls_crypt: None,
+            pkcs12: None,
             working_dir: locked.clone(),
             extra_args: vec![],
         };
@@ -901,6 +932,29 @@ mod tests {
         assert!(
             install_log_pos.is_some() && openvpn_pos.is_some() && install_log_pos < openvpn_pos,
             "expected log pre-creation before openvpn launch, cmds: {cmds:?}"
+        );
+    }
+
+    #[test]
+    fn up_uses_interactive_runner_for_openvpn_launch() {
+        let run_dir = TempDir::new().unwrap();
+        let cfg_dir = TempDir::new().unwrap();
+        let log = "DCO device tun1 opened\nInitialization Sequence Completed\n";
+        let runner = FakeRunner::new(1234, log);
+        let rt = Runtime::with_poll_interval(
+            runner,
+            run_dir.path().to_path_buf(),
+            Duration::from_millis(1),
+        );
+        let profile = dummy_profile(&cfg_dir, "serpro");
+
+        rt.up(&profile, Duration::from_secs(5), &mut || {}).unwrap();
+        let interactive = rt.runner.interactive_commands.borrow();
+        assert!(
+            interactive
+                .iter()
+                .any(|(p, a)| p == "sudo" && a.first().map(String::as_str) == Some("openvpn")),
+            "expected sudo openvpn to run interactively for TTY prompts (sudo/PIN)"
         );
     }
 }

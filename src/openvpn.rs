@@ -41,6 +41,10 @@ pub fn build_openvpn_args(
         args.push("--tls-crypt".to_string());
         args.push(tls_crypt.to_string_lossy().into_owned());
     }
+    if let Some(pkcs12) = &profile.pkcs12 {
+        args.push("--pkcs12".to_string());
+        args.push(pkcs12.to_string_lossy().into_owned());
+    }
 
     args.extend(profile.extra_args.iter().cloned());
 
@@ -125,6 +129,7 @@ mod tests {
             cert: None,
             key: None,
             tls_crypt: None,
+            pkcs12: None,
             working_dir: PathBuf::from("/home/u/.config/gvpn/profiles/huracan"),
             extra_args: vec!["--verb".into(), "3".into()],
         };
@@ -223,5 +228,38 @@ Mon Dec 07 08:20:03 2026 Initialization Sequence Completed
 
         let short = "a\nb\n";
         assert_eq!(tail_lines(short, 10), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn builds_pkcs12_openvpn_arg() {
+        let serpro = ResolvedProfile {
+            name: "serpro".into(),
+            config: PathBuf::from("/home/u/.config/gvpn/profiles/serpro/serpro.conf"),
+            ca: None,
+            auth_user_pass: None,
+            cert: None,
+            key: None,
+            tls_crypt: None,
+            pkcs12: Some(PathBuf::from(
+                "/home/u/.config/gvpn/profiles/serpro/client.pfx",
+            )),
+            working_dir: PathBuf::from("/home/u/.config/gvpn/profiles/serpro"),
+            extra_args: vec![],
+        };
+
+        let args = build_openvpn_args(
+            &serpro,
+            Path::new("/run/gvpn/serpro.pid"),
+            Path::new("/run/gvpn/serpro.log"),
+        );
+
+        assert!(
+            args.windows(2).any(|w| w
+                == [
+                    "--pkcs12",
+                    "/home/u/.config/gvpn/profiles/serpro/client.pfx"
+                ]),
+            "expected --pkcs12 in {args:?}"
+        );
     }
 }
